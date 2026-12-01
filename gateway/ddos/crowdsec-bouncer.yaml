@@ -1,0 +1,23 @@
+# CrowdSec nftables bouncer configuration for Lanticell gateway nodes
+mode: nftables
+update_frequency: 10s
+log_mode: file
+log_dir: /var/log/crowdsec/
+log_level: info
+api_url: http://127.0.0.1:8085/
+api_key: ${CROWDSEC_BOUNCER_API_KEY}
+disable_ipv6: false
+deny_action: DROP
+nftables:
+  ipv4:
+    enabled: true
+    set-only: true
+    table: lanticell_filter
+    chain: prerouting_raw
+    set: lanticell_blocklist_v4
+  ipv6:
+    enabled: true
+    set-only: true
+    table: lanticell_filter
+    chain: prerouting_raw
+    set: lanticell_blocklist_v6

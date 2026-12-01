@@ -43,6 +43,7 @@ services:
       - gateway_certs:/etc/nginx/certs
     depends_on:
       - sample-origin
+      - botd
 
   gateway-agent:
     build:

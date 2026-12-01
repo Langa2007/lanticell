@@ -313,3 +313,36 @@ func TestBillingUsageStatusAndMetrics(t *testing.T) {
 		t.Fatalf("expected Prometheus metrics output, got %d", metricsRes.Code)
 	}
 }
+
+func TestRegionalEdgePoPsAndFailoverSteering(t *testing.T) {
+	srv := newTestServer()
+	h := srv.Handler()
+
+	reg := doJSON(t, h, http.MethodPost, "/api/v1/auth/register", "", map[string]string{
+		"tenant_name": "Edge Ops",
+		"email":       "netops@lanticell.africa",
+		"password":    "StrongPass123!",
+	})
+	var regResp struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(reg.Body.Bytes(), &regResp)
+
+	// Healthy east-africa routes to nbo-01 (KIXP)
+	s1 := doJSON(t, h, http.MethodGet, "/api/v1/edge/steering?region=east-africa", "", nil)
+	if s1.Code != http.StatusOK || !strings.Contains(s1.Body.String(), `"active_pop":"nbo-01"`) {
+		t.Fatalf("expected nbo-01 active, got %d: %s", s1.Code, s1.Body.String())
+	}
+
+	// Mark nbo-01 unhealthy -> automatic failover to jnb-01 (NAPAfrica)
+	upd := doJSON(t, h, http.MethodPut, "/api/v1/operator/edge/pops/nbo-01", regResp.Token, map[string]any{
+		"healthy":           false,
+		"scrubbing_partner": "Upstream-Scrub-A",
+	})
+	if upd.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating PoP, got %d: %s", upd.Code, upd.Body.String())
+	}
+
+	s2 := doJSON(t, h, http.MethodGet, "/api/v1/edge/steering?region=east-africa", "", nil)
+	if s2.Code != http.StatusOK || !strings.Contains(s2.Body.String(), `"active_pop":"jnb-01"`) || !strings.Contains(s2.Body.String(), `"failed_over":true`) {
+		t.Fatalf("expected failover to jnb-01, got %d: %s", s2.Code, s2.Body.String())
+	}
+}

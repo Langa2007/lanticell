@@ -1,0 +1,27 @@
+# ExaBGP Flowspec template for upstream transit / IXP scrubbing mitigation
+# Replace ASN, neighbor IP, and local-address with authorized network allocations.
+
+neighbor 192.0.2.1 {
+    router-id 198.51.100.10;
+    local-address 198.51.100.10;
+    local-as 65010;
+    peer-as 64512;
+
+    family {
+        ipv4 flow;
+    }
+
+    static {
+        # Example emergency UDP amplification drop rule (rate 0 = discard)
+        route {
+            match {
+                destination 198.51.100.0/24;
+                protocol =udp;
+                source-port =19 =123 =1900 =11211;
+            }
+            then {
+                discard;
+            }
+        }
+    }
+}

@@ -53,6 +53,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /status", s.handlePublicStatus)
+	mux.HandleFunc("GET /api/v1/edge/pops", s.handleListEdgePoPs)
+	mux.HandleFunc("GET /api/v1/edge/steering", s.handleEdgeSteering)
 	mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 
@@ -76,6 +78,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/billing/usage", s.requireAuth(http.HandlerFunc(s.handleGetUsage)))
 	mux.Handle("PUT /api/v1/billing/plan", s.requireAuth(s.requireWriteRole(http.HandlerFunc(s.handleUpdatePlan))))
 	mux.Handle("POST /api/v1/operator/incidents", s.requireAuth(s.requireWriteRole(http.HandlerFunc(s.handleCreateIncident))))
+	mux.Handle("PUT /api/v1/operator/edge/pops/{code}", s.requireAuth(s.requireWriteRole(http.HandlerFunc(s.handleUpdateEdgePoP))))
 	mux.Handle("GET /api/v1/sites/{id}/waf/exclusions", s.requireAuth(http.HandlerFunc(s.handleListWAFExclusions)))
 	mux.Handle("POST /api/v1/sites/{id}/waf/exclusions", s.requireAuth(s.requireWriteRole(http.HandlerFunc(s.handleAddWAFExclusion))))
 	mux.Handle("DELETE /api/v1/sites/{id}/waf/exclusions/{exclusionId}", s.requireAuth(s.requireWriteRole(http.HandlerFunc(s.handleDeleteWAFExclusion))))
@@ -714,6 +717,86 @@ func (s *Server) handleAgentUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	rec := s.Store.RecordUsage(req.TenantID, req.PeriodMonth, req.InspectedRequests, req.BlockedRequests, req.BytesInspected, time.Now().UTC())
 	writeJSON(w, http.StatusAccepted, rec)
+}
+
+func (s *Server) handleListEdgePoPs(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"pops": s.Store.ListEdgePoPs()})
+}
+
+func (s *Server) handleEdgeSteering(w http.ResponseWriter, r *http.Request) {
+	region := r.URL.Query().Get("region")
+	if region == "" {
+		region = "east-africa"
+	}
+	primary, selected, failedOver, ok := s.Store.ResolveEdgeSteering(region)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "no healthy PoP available for region")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"region":      region,
+		"primary_pop": primary.Code,
+		"active_pop":  selected.Code,
+		"ixp":         selected.IXP,
+		"failed_over": failedOver,
+	})
+}
+
+func (s *Server) handleUpdateEdgePoP(w http.ResponseWriter, r *http.Request) {
+	claims := claimsFromContext(r.Context())
+	code := r.PathValue("code")
+	var req struct {
+		Healthy            bool   `json:"healthy"`
+		ScrubbingPartner   string `json:"scrubbing_partner"`
+		TestedCapacityGbps int    `json:"tested_capacity_gbps"`
+		FailoverPoPCode    string `json:"failover_pop_code"`
+		City               string `json:"city"`
+		Region             string `json:"region"`
+		IXP                string `json:"ixp"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	var existing *store.EdgePoP
+	for _, p := range s.Store.ListEdgePoPs() {
+		if p.Code == code {
+			cp := p
+			existing = &cp
+			break
+		}
+	}
+	pop := store.EdgePoP{
+		Code:               code,
+		City:               req.City,
+		Region:             req.Region,
+		IXP:                req.IXP,
+		ScrubbingPartner:   req.ScrubbingPartner,
+		TestedCapacityGbps: req.TestedCapacityGbps,
+		Healthy:            req.Healthy,
+		FailoverPoPCode:    req.FailoverPoPCode,
+		UpdatedAt:          time.Now().UTC(),
+	}
+	if existing != nil {
+		if pop.City == "" {
+			pop.City = existing.City
+		}
+		if pop.Region == "" {
+			pop.Region = existing.Region
+		}
+		if pop.IXP == "" {
+			pop.IXP = existing.IXP
+		}
+		if pop.FailoverPoPCode == "" {
+			pop.FailoverPoPCode = existing.FailoverPoPCode
+		}
+		if pop.TestedCapacityGbps == 0 {
+			pop.TestedCapacityGbps = existing.TestedCapacityGbps
+		}
+	}
+	s.Store.UpsertEdgePoP(pop)
+	s.recordAudit(claims.TenantID, claims.UserID, "edge.pop_update", "edge_pop", code, map[string]string{"healthy": strconv.FormatBool(pop.Healthy)})
+	writeJSON(w, http.StatusOK, pop)
 }
 
 func (s *Server) handleGetBotPolicy(w http.ResponseWriter, r *http.Request) {

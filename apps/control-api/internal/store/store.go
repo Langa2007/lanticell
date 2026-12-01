@@ -144,6 +144,19 @@ type StatusIncident struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type EdgePoP struct {
+	Code               string    `json:"code"`
+	City               string    `json:"city"`
+	Region             string    `json:"region"`
+	IXP                string    `json:"ixp"`
+	ScrubbingPartner   string    `json:"scrubbing_partner,omitempty"`
+	TestedCapacityGbps int       `json:"tested_capacity_gbps"`
+	AnycastEnabled     bool      `json:"anycast_enabled"`
+	Healthy            bool      `json:"healthy"`
+	FailoverPoPCode    string    `json:"failover_pop_code"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
 type WAFExclusion struct {
 	ID          string     `json:"id"`
 	TenantID    string     `json:"tenant_id"`
@@ -188,6 +201,7 @@ type Store struct {
 	tenantPlans    map[string]TenantPlan              // key: tenantID
 	usageRecords   map[string]UsageRecord             // key: tenantID + ":" + periodMonth
 	incidents      []StatusIncident
+	edgePoPs       map[string]EdgePoP
 	securityEvents []SecurityEvent
 	auditLogs      []AuditLog
 	gateways       map[string]GatewayNode
@@ -209,6 +223,12 @@ func NewStore() *Store {
 		apiInventory:  make(map[string][]APIInventoryEntry),
 		tenantPlans:   make(map[string]TenantPlan),
 		usageRecords:  make(map[string]UsageRecord),
+		edgePoPs: map[string]EdgePoP{
+			"nbo-01": {Code: "nbo-01", City: "Nairobi", Region: "east-africa", IXP: "KIXP", TestedCapacityGbps: 10, Healthy: true, FailoverPoPCode: "jnb-01"},
+			"jnb-01": {Code: "jnb-01", City: "Johannesburg", Region: "southern-africa", IXP: "NAPAfrica", TestedCapacityGbps: 20, Healthy: true, FailoverPoPCode: "cpt-01"},
+			"cpt-01": {Code: "cpt-01", City: "Cape Town", Region: "southern-africa", IXP: "NAPAfrica", TestedCapacityGbps: 10, Healthy: true, FailoverPoPCode: "jnb-01"},
+			"los-01": {Code: "los-01", City: "Lagos", Region: "west-africa", IXP: "IXPN", TestedCapacityGbps: 10, Healthy: true, FailoverPoPCode: "jnb-01"},
+		},
 		gateways:      make(map[string]GatewayNode),
 		version:       1,
 	}
@@ -737,4 +757,39 @@ func (s *Store) Counts() (sites int, gateways int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.sites), len(s.gateways)
+}
+
+func (s *Store) ListEdgePoPs() []EdgePoP {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]EdgePoP, 0, len(s.edgePoPs))
+	for _, p := range s.edgePoPs {
+		out = append(out, p)
+	}
+	return out
+}
+
+func (s *Store) UpsertEdgePoP(pop EdgePoP) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.edgePoPs[pop.Code] = pop
+}
+
+// ResolveEdgeSteering selects a healthy PoP for the requested region, failing over if unhealthy.
+func (s *Store) ResolveEdgeSteering(region string) (primary EdgePoP, selected EdgePoP, failedOver bool, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.edgePoPs {
+		if p.Region == region {
+			primary = p
+			if p.Healthy {
+				return primary, p, false, true
+			}
+			if fb, exists := s.edgePoPs[p.FailoverPoPCode]; exists && fb.Healthy {
+				return primary, fb, true, true
+			}
+			return primary, EdgePoP{}, true, false
+		}
+	}
+	return EdgePoP{}, EdgePoP{}, false, false
 }

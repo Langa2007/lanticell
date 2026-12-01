@@ -27,12 +27,56 @@ func RenderNginxConfig(bundle validator.ConfigBundle) string {
 		if wafMode == "" {
 			wafMode = "monitor"
 		}
-		b.WriteString(fmt.Sprintf("    # WAF mode: %s (CRS %s)\n", wafMode, site.CRSVersion))
+		botMode := site.BotMode
+		if botMode == "" {
+			botMode = "observe"
+		}
+		b.WriteString(fmt.Sprintf("    # WAF mode: %s (CRS %s) | Bot mode: %s\n", wafMode, site.CRSVersion, botMode))
 		for _, ex := range site.WAFExclusions {
 			b.WriteString(fmt.Sprintf("    # WAF exclusion: route=%s rule=%s\n", ex.RoutePrefix, ex.RuleID))
 		}
-		b.WriteString("\n")
-		b.WriteString("    location / {\n")
+		b.WriteString("    resolver 127.0.0.11 valid=30s ipv6=off;\n")
+		b.WriteString("    set $lanticell_botd \"http://botd:8090\";\n")
+		b.WriteString("    set $lanticell_bot_action \"off\";\n\n")
+
+		// Internal auth_request subrequest to botd with 15ms fail-open budget
+		b.WriteString("    location = /_lanticell/auth {\n")
+		b.WriteString("        internal;\n")
+		b.WriteString("        proxy_pass $lanticell_botd/auth-check;\n")
+		b.WriteString("        proxy_pass_request_body off;\n")
+		b.WriteString("        proxy_set_header Content-Length \"\";\n")
+		b.WriteString("        proxy_set_header X-Original-URI $request_uri;\n")
+		b.WriteString("        proxy_set_header X-Original-Method $request_method;\n")
+		b.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
+		b.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n")
+		b.WriteString("        proxy_set_header X-Request-ID $request_id;\n")
+		b.WriteString(fmt.Sprintf("        proxy_set_header X-Lanticell-Site-ID \"%s\";\n", site.SiteID))
+		b.WriteString(fmt.Sprintf("        proxy_set_header X-Lanticell-Tenant-ID \"%s\";\n", site.TenantID))
+		b.WriteString(fmt.Sprintf("        proxy_set_header X-Lanticell-Bot-Mode \"%s\";\n", botMode))
+		b.WriteString(fmt.Sprintf("        proxy_set_header X-Lanticell-Allowlisted-Bots \"%s\";\n", strings.Join(site.AllowlistedBots, ",")))
+		b.WriteString("        proxy_connect_timeout 15ms;\n")
+		b.WriteString("        proxy_read_timeout 20ms;\n")
+		b.WriteString("    }\n\n")
+
+		// Inbuilt PoW challenge endpoints served by botd
+		b.WriteString("    location ^~ /_lanticell/challenge {\n")
+		b.WriteString("        proxy_pass $lanticell_botd$request_uri;\n")
+		b.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
+		b.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n")
+		b.WriteString("    }\n\n")
+
+		b.WriteString("    location @lanticell_challenge {\n")
+		b.WriteString("        proxy_pass $lanticell_botd/_lanticell/challenge;\n")
+		b.WriteString("        proxy_set_header X-Original-URI $request_uri;\n")
+		b.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
+		b.WriteString("    }\n\n")
+
+		b.WriteString("    location @lanticell_blocked {\n")
+		b.WriteString("        default_type application/json;\n")
+		b.WriteString("        return 403 '{\"error\":\"blocked by Lanticell security policy\"}';\n")
+		b.WriteString("    }\n\n")
+
+		b.WriteString("    location @lanticell_origin_fallback {\n")
 		b.WriteString(fmt.Sprintf("        proxy_pass %s;\n", site.UpstreamURL))
 		b.WriteString("        proxy_http_version 1.1;\n")
 		b.WriteString("        proxy_set_header Host $host;\n")
@@ -41,6 +85,26 @@ func RenderNginxConfig(bundle validator.ConfigBundle) string {
 		b.WriteString("        proxy_set_header X-Forwarded-Proto $scheme;\n")
 		b.WriteString("        proxy_set_header X-Request-ID $request_id;\n")
 		b.WriteString(fmt.Sprintf("        proxy_set_header X-Lanticell-Origin-Secret \"%s\";\n", site.OriginSecret))
+		b.WriteString("        proxy_set_header X-Lanticell-Bot-Action \"observe-failopen\";\n")
+		b.WriteString("    }\n\n")
+
+		b.WriteString("    location / {\n")
+		if botMode != "off" {
+			b.WriteString("        auth_request /_lanticell/auth;\n")
+			b.WriteString("        auth_request_set $lanticell_bot_action $upstream_http_x_lanticell_bot_action;\n")
+			b.WriteString("        error_page 401 = @lanticell_challenge;\n")
+			b.WriteString("        error_page 403 = @lanticell_blocked;\n")
+			b.WriteString("        error_page 500 = @lanticell_origin_fallback;\n")
+		}
+		b.WriteString(fmt.Sprintf("        proxy_pass %s;\n", site.UpstreamURL))
+		b.WriteString("        proxy_http_version 1.1;\n")
+		b.WriteString("        proxy_set_header Host $host;\n")
+		b.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
+		b.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n")
+		b.WriteString("        proxy_set_header X-Forwarded-Proto $scheme;\n")
+		b.WriteString("        proxy_set_header X-Request-ID $request_id;\n")
+		b.WriteString(fmt.Sprintf("        proxy_set_header X-Lanticell-Origin-Secret \"%s\";\n", site.OriginSecret))
+		b.WriteString("        proxy_set_header X-Lanticell-Bot-Action $lanticell_bot_action;\n")
 		b.WriteString(fmt.Sprintf("        proxy_connect_timeout %dms;\n", site.ConnectTimeoutMs))
 		b.WriteString(fmt.Sprintf("        proxy_read_timeout %dms;\n", site.ReadTimeoutMs))
 		b.WriteString("    }\n")

@@ -74,6 +74,9 @@ func TestApplyBundleAndPreserveLastGood(t *testing.T) {
 	if !strings.Contains(string(confBytes), "server_name app.example.co.ke;") {
 		t.Fatalf("missing server_name in generated config")
 	}
+	if !strings.Contains(string(confBytes), "auth_request /_lanticell/auth;") || !strings.Contains(string(confBytes), "/_lanticell/challenge") {
+		t.Fatalf("expected NGINX auth_request and PoW challenge wiring in generated config")
+	}
 
 	// Attempt to apply a tampered / invalid bundle; must fail and preserve v2
 	tampered := valid

@@ -5,17 +5,39 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lanticell/bot-engine/state"
 	detectorsdk "github.com/lanticell/detector-sdk"
 )
 
-// Detector evaluates protocol and header consistency while tolerating African proxy-compressed mobile browsers.
-type Detector struct{}
+// Detector evaluates protocol/header consistency and mid-session attribute drift
+// while tolerating African proxy-compressed mobile browsers.
+type Detector struct {
+	Store *state.MemoryStore
+}
 
 func New() *Detector { return &Detector{} }
+
+func NewWithStore(st *state.MemoryStore) *Detector {
+	return &Detector{Store: st}
+}
 
 func (d *Detector) Name() string { return "client_consistency" }
 
 func (d *Detector) Evaluate(_ context.Context, req detectorsdk.RequestFeatures) detectorsdk.Signal {
+	// Detect mid-session User-Agent / Accept-Language drift (token harvester / proxy-bridge replay)
+	if d.Store != nil && req.SessionKey != "" {
+		attr := strings.ToLower(req.UserAgent) + "|" + strings.ToLower(req.Headers["Accept-Language"])
+		if d.Store.CheckAndSetSessionAttribute(req.SiteID+":"+req.SessionKey, attr) {
+			return detectorsdk.Signal{
+				Detector:   d.Name(),
+				Score:      0.85,
+				Confidence: 0.90,
+				ReasonCode: "session_attribute_drift",
+				TTL:        15 * time.Minute,
+			}
+		}
+	}
+
 	if req.RouteType == "api" || req.RouteType == "webhook" || !req.IsBrowserRoute {
 		return detectorsdk.Signal{Detector: d.Name(), Score: 0, Confidence: 0.9, ReasonCode: "non_browser_route"}
 	}

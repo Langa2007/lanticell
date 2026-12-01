@@ -77,6 +77,13 @@ func TestApplyBundleAndPreserveLastGood(t *testing.T) {
 	if !strings.Contains(string(confBytes), "auth_request /_lanticell/auth;") || !strings.Contains(string(confBytes), "/_lanticell/challenge") {
 		t.Fatalf("expected NGINX auth_request and PoW challenge wiring in generated config")
 	}
+	conf := string(confBytes)
+	if strings.Count(conf, "proxy_set_header Host $host;") < 3 {
+		t.Fatal("expected host binding on auth and challenge proxy locations")
+	}
+	if strings.Count(conf, "proxy_set_header X-Lanticell-Site-ID \"s1\";") < 3 {
+		t.Fatal("expected site binding on auth and challenge proxy locations")
+	}
 
 	// Attempt to apply a tampered / invalid bundle; must fail and preserve v2
 	tampered := valid

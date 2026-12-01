@@ -43,6 +43,7 @@ func RenderNginxConfig(bundle validator.ConfigBundle) string {
 		b.WriteString("    location = /_lanticell/auth {\n")
 		b.WriteString("        internal;\n")
 		b.WriteString("        proxy_pass $lanticell_botd/auth-check;\n")
+		b.WriteString("        proxy_set_header Host $host;\n")
 		b.WriteString("        proxy_pass_request_body off;\n")
 		b.WriteString("        proxy_set_header Content-Length \"\";\n")
 		b.WriteString("        proxy_set_header X-Original-URI $request_uri;\n")
@@ -61,14 +62,18 @@ func RenderNginxConfig(bundle validator.ConfigBundle) string {
 		// Inbuilt PoW challenge endpoints served by botd
 		b.WriteString("    location ^~ /_lanticell/challenge {\n")
 		b.WriteString("        proxy_pass $lanticell_botd$request_uri;\n")
+		b.WriteString("        proxy_set_header Host $host;\n")
 		b.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
 		b.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n")
+		b.WriteString(fmt.Sprintf("        proxy_set_header X-Lanticell-Site-ID \"%s\";\n", site.SiteID))
 		b.WriteString("    }\n\n")
 
 		b.WriteString("    location @lanticell_challenge {\n")
 		b.WriteString("        proxy_pass $lanticell_botd/_lanticell/challenge;\n")
+		b.WriteString("        proxy_set_header Host $host;\n")
 		b.WriteString("        proxy_set_header X-Original-URI $request_uri;\n")
 		b.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
+		b.WriteString(fmt.Sprintf("        proxy_set_header X-Lanticell-Site-ID \"%s\";\n", site.SiteID))
 		b.WriteString("    }\n\n")
 
 		b.WriteString("    location @lanticell_blocked {\n")

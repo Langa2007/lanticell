@@ -27,7 +27,7 @@ func newTestAggregator() (*scoring.Aggregator, *reputation.Detector) {
 	agg := scoring.NewAggregator(
 		rate.New(mem, 10*time.Second, 15),
 		sequence.New(mem),
-		clientconsistency.New(),
+		clientconsistency.NewWithStore(mem),
 		accountabuse.New(mem, 1*time.Minute, 5),
 		scraping.New(mem, 1*time.Minute, 10),
 		rep,
@@ -148,10 +148,22 @@ func TestAllowlistedBotsAndWebhooks(t *testing.T) {
 func TestInbuiltPoWChallengeAndClearanceCookie(t *testing.T) {
 	mgr := challenge.NewManager([]byte("super-secret-challenge-key-32b!!"), 2, 15*time.Minute)
 	now := time.Now().UTC()
-	prefix := "102.89.10.0/24"
-	ua := "Mozilla/5.0"
+	bind := challenge.ClientBinding{
+		SiteID:       "s1",
+		Host:         "shop.example.co.ke",
+		ClientPrefix: "102.89.10.0/24",
+		UserAgent:    "Mozilla/5.0",
+		AcceptLang:   "en-KE,en;q=0.9",
+	}
+	tel := challenge.BrowserTelemetry{
+		TopFrame:         true,
+		NativeFnIntact:   true,
+		NoWebdriver:      true,
+		ViewportCoherent: true,
+		PaintFrames:      2,
+	}
 
-	token := mgr.CreateChallenge(prefix, ua, now)
+	token := mgr.CreateChallenge(bind, now)
 	var solution string
 	for i := 0; i < 100000; i++ {
 		cand := fmt.Sprintf("%d", i)
@@ -165,14 +177,88 @@ func TestInbuiltPoWChallengeAndClearanceCookie(t *testing.T) {
 		t.Fatalf("failed to solve test PoW")
 	}
 
-	cookie, ok := mgr.VerifyPoW(token, solution, prefix, ua, now)
+	// Spoofed JS API (content_main.js override) or srcdoc iframe must fail
+	spoofTel := tel
+	spoofTel.NativeFnIntact = false
+	if _, ok := mgr.VerifyPoW(token, solution, bind, spoofTel, now); ok {
+		t.Fatalf("expected spoofed native_fn_intact=false telemetry to fail")
+	}
+
+	iframeTel := tel
+	iframeTel.TopFrame = false
+	if _, ok := mgr.VerifyPoW(token, solution, bind, iframeTel, now); ok {
+		t.Fatalf("expected embedded top_frame=false telemetry to fail")
+	}
+
+	// Valid solve issues bound cookie
+	cookie, ok := mgr.VerifyPoW(token, solution, bind, tel, now)
 	if !ok || cookie == "" {
 		t.Fatalf("expected valid PoW solution to issue clearance cookie")
 	}
-	if !mgr.VerifyClearance(cookie, prefix, ua, now.Add(5*time.Minute)) {
+
+	// Single-use token replay must fail
+	if _, ok := mgr.VerifyPoW(token, solution, bind, tel, now); ok {
+		t.Fatalf("replayed PoW token must be rejected")
+	}
+
+	if !mgr.VerifyClearance(cookie, bind, now.Add(5*time.Minute)) {
 		t.Fatalf("expected clearance cookie to verify")
 	}
-	if mgr.VerifyClearance(cookie, "10.0.0.0/24", ua, now.Add(5*time.Minute)) {
+	wrongPrefix := bind
+	wrongPrefix.ClientPrefix = "10.0.0.0/24"
+	if mgr.VerifyClearance(cookie, wrongPrefix, now.Add(5*time.Minute)) {
 		t.Fatalf("clearance cookie must be bound to client prefix")
+	}
+	wrongSite := bind
+	wrongSite.SiteID = "other-site"
+	if mgr.VerifyClearance(cookie, wrongSite, now.Add(5*time.Minute)) {
+		t.Fatalf("clearance cookie must be bound to site_id")
+	}
+}
+
+func TestSessionAttributeDriftDetected(t *testing.T) {
+	agg, _ := newTestAggregator()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	pol := scoring.SiteBotPolicy{Mode: "enforce"}
+
+	// Request 1: Chrome browser establishes session
+	dec1 := agg.Evaluate(ctx, detectorsdk.RequestFeatures{
+		SiteID:         "s1",
+		Method:         "GET",
+		Route:          "/products",
+		RouteType:      "public",
+		ClientPrefix:   "41.90.64.0/24",
+		SessionKey:     "sess-abc",
+		UserAgent:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0",
+		Headers:        map[string]string{"Accept": "text/html", "Accept-Language": "en-KE"},
+		IsBrowserRoute: true,
+		Timestamp:      now,
+	}, pol)
+	if dec1.Action != "allow" {
+		t.Fatalf("expected clean session start to allow, got %s", dec1.Action)
+	}
+
+	// Request 2: Same session replayed with drifted Accept-Language / User-Agent
+	dec2 := agg.Evaluate(ctx, detectorsdk.RequestFeatures{
+		SiteID:         "s1",
+		Method:         "GET",
+		Route:          "/products",
+		RouteType:      "public",
+		ClientPrefix:   "41.90.64.0/24",
+		SessionKey:     "sess-abc",
+		UserAgent:      "Mozilla/5.0 (X11; Linux x86_64) Firefox/129.0",
+		Headers:        map[string]string{"Accept": "*/*", "Accept-Language": "ru-RU"},
+		IsBrowserRoute: true,
+		Timestamp:      now.Add(2 * time.Second),
+	}, pol)
+	foundDrift := false
+	for _, r := range dec2.ReasonCodes {
+		if r == "session_attribute_drift" {
+			foundDrift = true
+		}
+	}
+	if !foundDrift {
+		t.Fatalf("expected session_attribute_drift reason code, got %v", dec2.ReasonCodes)
 	}
 }

@@ -1,17 +1,26 @@
 package challenge
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
+	"net/url"
+	"strings"
 )
 
 // RenderInterstitialHTML returns a self-contained HTML + WebCrypto SHA-256 Proof-of-Work page.
-// It uses zero third-party scripts or external CAPTCHA services.
+// It validates top-frame ownership, native function integrity (Function.prototype.toString),
+// WebDriver absence, viewport coherence, and animation paint frames before submitting.
 func RenderInterstitialHTML(token string, difficulty int, originalURI string) string {
+	parsedURI, err := url.ParseRequestURI(originalURI)
+	if err != nil || parsedURI.IsAbs() || parsedURI.Host != "" || !strings.HasPrefix(parsedURI.Path, "/") || strings.HasPrefix(parsedURI.Path, "//") || strings.Contains(parsedURI.Path, "\\") {
+		originalURI = "/"
+	}
 	safeURI := html.EscapeString(originalURI)
 	if safeURI == "" {
 		safeURI = "/"
 	}
+	redirectURI, _ := json.Marshal(originalURI)
 	return fmt.Sprintf(`<!doctype html>
 <html lang="en">
 <head>
@@ -40,6 +49,38 @@ func RenderInterstitialHTML(token string, difficulty int, originalURI string) st
       const statusEl = document.getElementById("status");
       const enc = new TextEncoder();
 
+      function checkNativeIntact() {
+        try {
+          const fnToStr = Function.prototype.toString;
+          const mmSrc = fnToStr.call(window.matchMedia);
+          if (!mmSrc.includes("[native code]")) return false;
+          if (Object.prototype.hasOwnProperty.call(window, "matchMedia")) return false;
+          const uaDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, "userAgent");
+          if (uaDesc && uaDesc.get && !fnToStr.call(uaDesc.get).includes("[native code]")) return false;
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      const paintFrames = await new Promise((resolve) => {
+        let frames = 0;
+        function step() {
+          frames++;
+          if (frames >= 2) resolve(frames);
+          else requestAnimationFrame(step);
+        }
+        requestAnimationFrame(step);
+      });
+
+      const telemetry = {
+        top_frame: window.top === window.self && location.origin !== "null",
+        native_fn_intact: checkNativeIntact(),
+        no_webdriver: !navigator.webdriver,
+        viewport_coherent: window.outerWidth >= window.innerWidth && window.outerHeight >= window.innerHeight,
+        paint_frames: paintFrames
+      };
+
       for (let nonce = 0; nonce < 5000000; nonce++) {
         const data = enc.encode(token + ":" + nonce);
         const buf = await crypto.subtle.digest("SHA-256", data);
@@ -53,10 +94,10 @@ func RenderInterstitialHTML(token string, difficulty int, originalURI string) st
           const res = await fetch("/_lanticell/challenge/verify", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token: token, solution: String(nonce) })
+            body: JSON.stringify({ token: token, solution: String(nonce), telemetry: telemetry })
           });
           if (res.ok) {
-            window.location.replace(%q);
+            window.location.replace(%s);
             return;
           }
           break;
@@ -67,5 +108,5 @@ func RenderInterstitialHTML(token string, difficulty int, originalURI string) st
   </script>
 </body>
 </html>
-`, safeURI, token, difficulty, originalURI)
+`, safeURI, token, difficulty, string(redirectURI))
 }

@@ -45,18 +45,25 @@ func TestNginxAuthCheckChallengeAndClearanceFlow(t *testing.T) {
 		t.Fatalf("expected 401 challenge trigger for scripted bot, got %d (action=%s)", rec.Code, rec.Header().Get("X-Lanticell-Bot-Action"))
 	}
 
-	// 2. Fetch HTML interstitial page
+	// 2. Fetch HTML interstitial page and verify anti-framing + integrity checks
 	pageReq := httptest.NewRequest(http.MethodGet, "/_lanticell/challenge", nil)
 	pageReq.Header.Set("X-Real-IP", "198.51.100.42")
 	pageReq.Header.Set("User-Agent", "python-requests/2.32.3")
 	pageReq.Header.Set("X-Original-URI", "/checkout?item=1")
+	pageReq.Header.Set("X-Lanticell-Site-ID", "s1")
 	pageRec := httptest.NewRecorder()
 	h.ServeHTTP(pageRec, pageReq)
 	if pageRec.Code != http.StatusTooManyRequests || !strings.Contains(pageRec.Body.String(), "crypto.subtle.digest") {
 		t.Fatalf("expected HTML PoW page, got %d", pageRec.Code)
 	}
+	if pageRec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(pageRec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatalf("expected DENY and frame-ancestors 'none' headers on challenge page")
+	}
+	if !strings.Contains(pageRec.Body.String(), "Function.prototype.toString") {
+		t.Fatalf("expected native function integrity check in interstitial JS")
+	}
 
-	// 3. Solve PoW challenge via /_lanticell/challenge/verify and receive clearance cookie
+	// 3. Solve PoW challenge via /_lanticell/challenge/verify with valid telemetry
 	tok := rec.Header().Get("X-Lanticell-Challenge-Token")
 	var sol string
 	for i := 0; i < 1000000; i++ {
@@ -70,14 +77,39 @@ func TestNginxAuthCheckChallengeAndClearanceFlow(t *testing.T) {
 	if sol == "" {
 		t.Fatalf("failed to solve 3-nibble PoW")
 	}
-	verBody, _ := json.Marshal(map[string]string{"token": tok, "solution": sol})
+	verBody, _ := json.Marshal(map[string]any{
+		"token":         tok,
+		"solution":      sol,
+		"site_id":       "spoofed-site",
+		"client_prefix": "203.0.113.0/24",
+		"user_agent":    "spoofed-agent",
+		"telemetry": map[string]any{
+			"top_frame":         true,
+			"native_fn_intact":  true,
+			"no_webdriver":      true,
+			"viewport_coherent": true,
+			"paint_frames":      2,
+		},
+	})
 	verReq := httptest.NewRequest(http.MethodPost, "/_lanticell/challenge/verify", bytes.NewReader(verBody))
 	verReq.Header.Set("X-Real-IP", "198.51.100.42")
 	verReq.Header.Set("User-Agent", "python-requests/2.32.3")
+	verReq.Header.Set("X-Lanticell-Site-ID", "s1")
 	verRec := httptest.NewRecorder()
 	h.ServeHTTP(verRec, verReq)
 	if verRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 verifying PoW, got %d: %s", verRec.Code, verRec.Body.String())
+	}
+
+	// Replay of the exact same token must be rejected
+	replayReq := httptest.NewRequest(http.MethodPost, "/_lanticell/challenge/verify", bytes.NewReader(verBody))
+	replayReq.Header.Set("X-Real-IP", "198.51.100.42")
+	replayReq.Header.Set("User-Agent", "python-requests/2.32.3")
+	replayReq.Header.Set("X-Lanticell-Site-ID", "s1")
+	replayRec := httptest.NewRecorder()
+	h.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on replayed PoW token, got %d", replayRec.Code)
 	}
 	cookies := verRec.Result().Cookies()
 	if len(cookies) == 0 || cookies[0].Name != "lanticell_clearance" {

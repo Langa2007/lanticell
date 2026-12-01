@@ -8,10 +8,11 @@ import (
 // MemoryStore provides bounded in-memory sliding-window counters and route sequence history.
 // Multi-node deployments can swap this interface for a Redis/Valkey-backed implementation.
 type MemoryStore struct {
-	mu        sync.Mutex
-	windows   map[string][]time.Time
-	sequences map[string][]string
-	maxKeys   int
+	mu           sync.Mutex
+	windows      map[string][]time.Time
+	sequences    map[string][]string
+	fingerprints map[string]string
+	maxKeys      int
 }
 
 func NewMemoryStore(maxKeys int) *MemoryStore {
@@ -19,9 +20,10 @@ func NewMemoryStore(maxKeys int) *MemoryStore {
 		maxKeys = 10000
 	}
 	return &MemoryStore{
-		windows:   make(map[string][]time.Time),
-		sequences: make(map[string][]string),
-		maxKeys:   maxKeys,
+		windows:      make(map[string][]time.Time),
+		sequences:    make(map[string][]string),
+		fingerprints: make(map[string]string),
+		maxKeys:      maxKeys,
 	}
 }
 
@@ -79,4 +81,28 @@ func (s *MemoryStore) evictOldestWindowLocked(cutoff time.Time) {
 		delete(s.windows, k)
 		return
 	}
+}
+
+// CheckAndSetSessionAttribute returns true if the session key previously recorded a different attribute value.
+func (s *MemoryStore) CheckAndSetSessionAttribute(sessionKey, attr string) bool {
+	if sessionKey == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.fingerprints) >= s.maxKeys {
+		for k := range s.fingerprints {
+			delete(s.fingerprints, k)
+			break
+		}
+	}
+	prev, exists := s.fingerprints[sessionKey]
+	if !exists {
+		s.fingerprints[sessionKey] = attr
+		return false
+	}
+	if prev != attr {
+		return true
+	}
+	return false
 }

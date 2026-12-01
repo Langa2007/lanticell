@@ -57,7 +57,7 @@ func NewBotServer(secret []byte) *BotServer {
 	agg := scoring.NewAggregator(
 		rate.New(mem, 10*time.Second, 30),
 		sequence.New(mem),
-		clientconsistency.New(),
+		clientconsistency.NewWithStore(mem),
 		accountabuse.New(mem, 1*time.Minute, 8),
 		scraping.New(mem, 1*time.Minute, 40),
 		rep,
@@ -118,7 +118,13 @@ func (s *BotServer) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"decision": dec}
 	if dec.Action == "challenge" {
 		s.ChallengeCount.Add(1)
-		resp["challenge_token"] = s.Chal.CreateChallenge(req.Features.ClientPrefix, req.Features.UserAgent, req.Features.Timestamp)
+		bind := challenge.ClientBinding{
+			SiteID:       req.Features.SiteID,
+			ClientPrefix: req.Features.ClientPrefix,
+			UserAgent:    req.Features.UserAgent,
+			AcceptLang:   req.Features.Headers["Accept-Language"],
+		}
+		resp["challenge_token"] = s.Chal.CreateChallenge(bind, req.Features.Timestamp)
 		resp["difficulty"] = s.Chal.Difficulty
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -153,10 +159,23 @@ func (s *BotServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 	clientIP := extractClientIP(r)
 	prefix := toClientPrefix(clientIP)
 	ua := r.Header.Get("User-Agent")
+	siteID := r.Header.Get("X-Lanticell-Site-ID")
+	acceptLang := r.Header.Get("Accept-Language")
+	bind := challenge.ClientBinding{
+		SiteID:       siteID,
+		Host:         r.Host,
+		ClientPrefix: prefix,
+		UserAgent:    ua,
+		AcceptLang:   acceptLang,
+	}
 
 	hasClearance := false
+	sessionKey := r.Header.Get("X-Lanticell-Session-Key")
 	if c, err := r.Cookie("lanticell_clearance"); err == nil {
-		hasClearance = s.Chal.VerifyClearance(c.Value, prefix, ua, now)
+		hasClearance = s.Chal.VerifyClearance(c.Value, bind, now)
+		if sessionKey == "" {
+			sessionKey = c.Value
+		}
 	}
 
 	routeType := classifyRoute(routePath)
@@ -164,15 +183,16 @@ func (s *BotServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 
 	features := detectorsdk.RequestFeatures{
 		TenantID:       r.Header.Get("X-Lanticell-Tenant-ID"),
-		SiteID:         r.Header.Get("X-Lanticell-Site-ID"),
+		SiteID:         siteID,
 		CorrelationID:  r.Header.Get("X-Request-ID"),
 		Method:         origMethod,
 		Route:          routePath,
 		RouteType:      routeType,
 		QueryKeys:      qKeys,
 		ClientPrefix:   prefix,
+		SessionKey:     sessionKey,
 		UserAgent:      ua,
-		Headers:        map[string]string{"Accept": r.Header.Get("Accept"), "Accept-Language": r.Header.Get("Accept-Language"), "X-OperaMini-Features": r.Header.Get("X-OperaMini-Features")},
+		Headers:        map[string]string{"Accept": r.Header.Get("Accept"), "Accept-Language": acceptLang, "X-OperaMini-Features": r.Header.Get("X-OperaMini-Features")},
 		IsBrowserRoute: isBrowser,
 		HasClearance:   hasClearance,
 		Timestamp:      now,
@@ -204,7 +224,7 @@ func (s *BotServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 	switch dec.Action {
 	case "challenge":
 		s.ChallengeCount.Add(1)
-		tok := s.Chal.CreateChallenge(prefix, ua, now)
+		tok := s.Chal.CreateChallenge(bind, now)
 		w.Header().Set("X-Lanticell-Challenge-Token", tok)
 		w.WriteHeader(http.StatusUnauthorized) // NGINX error_page 401 -> @lanticell_challenge
 	case "block", "rate_limit":
@@ -226,35 +246,42 @@ func (s *BotServer) handleChallengePage(w http.ResponseWriter, r *http.Request) 
 	if origURI == "" || !strings.HasPrefix(origURI, "/") {
 		origURI = "/"
 	}
-	token := s.Chal.CreateChallenge(prefix, ua, now)
+	bind := challenge.ClientBinding{
+		SiteID:       r.Header.Get("X-Lanticell-Site-ID"),
+		Host:         r.Host,
+		ClientPrefix: prefix,
+		UserAgent:    ua,
+		AcceptLang:   r.Header.Get("Accept-Language"),
+	}
+	token := s.Chal.CreateChallenge(bind, now)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 	w.WriteHeader(http.StatusTooManyRequests)
 	_, _ = w.Write([]byte(challenge.RenderInterstitialHTML(token, s.Chal.Difficulty, origURI)))
 }
 
 func (s *BotServer) handleChallengeVerify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Token        string `json:"token"`
-		Solution     string `json:"solution"`
-		ClientPrefix string `json:"client_prefix"`
-		UserAgent    string `json:"user_agent"`
+		Token     string                     `json:"token"`
+		Solution  string                     `json:"solution"`
+		Telemetry challenge.BrowserTelemetry `json:"telemetry"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	prefix := req.ClientPrefix
-	if prefix == "" {
-		prefix = toClientPrefix(extractClientIP(r))
+	bind := challenge.ClientBinding{
+		SiteID:       r.Header.Get("X-Lanticell-Site-ID"),
+		Host:         r.Host,
+		ClientPrefix: toClientPrefix(extractClientIP(r)),
+		UserAgent:    r.Header.Get("User-Agent"),
+		AcceptLang:   r.Header.Get("Accept-Language"),
 	}
-	ua := req.UserAgent
-	if ua == "" {
-		ua = r.Header.Get("User-Agent")
-	}
-	cookie, ok := s.Chal.VerifyPoW(req.Token, req.Solution, prefix, ua, time.Now().UTC())
+	cookie, ok := s.Chal.VerifyPoW(req.Token, req.Solution, bind, req.Telemetry, time.Now().UTC())
 	if !ok {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid or expired challenge solution"})
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid, replayed, or spoofed challenge verification"})
 		return
 	}
 	http.SetCookie(w, &http.Cookie{

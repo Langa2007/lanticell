@@ -1,3 +1,3 @@
 module github.com/lanticell/detector-sdk
 
-go 1.26
+go 1.27

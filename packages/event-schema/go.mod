@@ -1,3 +1,3 @@
 module github.com/lanticell/event-schema
 
-go 1.26
+go 1.27

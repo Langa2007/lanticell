@@ -1,6 +1,6 @@
 module github.com/lanticell/bot-engine
 
-go 1.26
+go 1.27
 
 require github.com/lanticell/detector-sdk v0.0.0
 
